@@ -43,7 +43,8 @@ class AuditRegressionTest {
                         override fun disconnect() {}
                         override fun usingProxy() = false
                         override fun getResponseCode() = 200
-                        override fun getOutputStream() = ByteArrayOutputStream()
+                        private val requestBody = ByteArrayOutputStream()
+                        override fun getOutputStream() = requestBody
                         override fun getInputStream(): java.io.InputStream {
                             if (!url.toString().startsWith(BuildConfig.API_GATEWAY + "/")) {
                                 throw java.io.IOException("Offline audit: non-business network disabled")
@@ -249,6 +250,43 @@ class AuditRegressionTest {
         }
     }
 
+    @Test fun signInResetsYesterdayLimitAndCompletesMissionInOneRun() {
+        val submissions = mutableListOf<String>()
+        val missionReads = mutableListOf<Int>()
+        val scoreReads = mutableListOf<Int>()
+        response = { connection ->
+            when (connection.url.path.removePrefix(URL(BuildConfig.API_GATEWAY).path)) {
+                "/acc/score/mission-lst" -> {
+                    missionReads += submissions.size
+                    """{"code":0,"data":{"dailyRSP":{"adId":"DAILY_CHECK_IN","score":10},
+                        "missions":[{"refId":"test-ad","name":"test task","score":20,"limit":1}]}}"""
+                }
+                "/acc/score/acc-score" -> {
+                    val total = when (submissions.size) {
+                        0 -> 100
+                        1 -> 110
+                        else -> 130
+                    }
+                    scoreReads += total
+                    val limits = if (total == 110) "[]" else """[{"refId":"test-ad","limit":1}]"""
+                    """{"code":0,"data":{"totalScore":$total,"limits":$limits,"daily":{"week":${if (total == 100) 0 else 127}}}}"""
+                }
+                "/acc/score/score-send" -> {
+                    val body = (connection.outputStream as ByteArrayOutputStream).toString("UTF-8")
+                    submissions += JSONObject(body).getString("adId")
+                    """{"code":0}"""
+                }
+                else -> error("Unexpected request: " + connection.url.path)
+            }
+        }
+
+        runAccount(credited = 30, timeoutSeconds = 100)
+        assertEquals(listOf("DAILY_CHECK_IN", "test-ad"), submissions)
+        assertEquals(listOf(0, 1, 2), missionReads)
+        assertEquals(listOf(100, 110, 110, 130, 130, 130), scoreReads)
+        assertTrue(TaskRunRepository.state.value.logs.any { it.contains("复查确认今日任务已全部完成") })
+    }
+
     private fun runTasks(expiredMini: Boolean, used: Int, credited: Int, expectedSubmissions: Int,
                          verificationFails: Boolean = false, finalReadFails: Boolean = false, limited: Boolean = false) {
         val submits = AtomicInteger()
@@ -272,8 +310,12 @@ class AuditRegressionTest {
                 "/acc/score/acc-score" -> {
                     val read = scoreReads.incrementAndGet()
                     if (read == 1) """{"code":0,"data":{"totalScore":100,"limits":[{"refId":"test-ad","limit":$used}]}}"""
-                    else if (verificationFails || (finalReadFails && read > 2)) """{"code":-99}""" else
-                        """{"code":0,"data":{"totalScore":${100 + credited}}}"""
+                    else if (verificationFails || (finalReadFails && read == 4)) """{"code":-99}"""
+                    else {
+                        val refId = if (limited) "other-ad" else "test-ad"
+                        val count = if (credited > 0) 1 else used
+                        """{"code":0,"data":{"totalScore":${100 + credited},"limits":[{"refId":"$refId","limit":$count}]}}"""
+                    }
                 }
                 "/acc/score/score-send" -> {
                     check(connection.getRequestProperty("ApplicationType") == "1,1")
@@ -284,6 +326,27 @@ class AuditRegressionTest {
                 else -> error("Unexpected request: "+connection.url.path)
             }
         }
+        runAccount(
+            credited = credited,
+            expiredMini = expiredMini,
+            expectImmediateCredit = credited > 0 && !limited,
+            finalFailure = verificationFails || finalReadFails,
+            timeoutSeconds = if (limited) 150 else 45
+        )
+        assertEquals(expectedSubmissions, submits.get())
+        assertEquals(if (expectedSubmissions > 0) 4 else 2, scoreReads.get())
+        if (expectedSubmissions > 0 && credited == 0) {
+            assertTrue(TaskRunRepository.state.value.logs.any { it.contains("未推进，已停止重复执行") })
+        }
+    }
+
+    private fun runAccount(
+        credited: Int,
+        timeoutSeconds: Long,
+        expiredMini: Boolean = false,
+        expectImmediateCredit: Boolean = false,
+        finalFailure: Boolean = false
+    ) {
         val complete = CountDownLatch(1)
         val verified = CountDownLatch(1)
         val scope = CoroutineScope(Dispatchers.Main)
@@ -312,14 +375,12 @@ class AuditRegressionTest {
             }
         }
         try {
-            if (credited > 0 && !limited) {
+            if (expectImmediateCredit) {
                 assertTrue("Credit was not verified before the task wait", verified.await(5, TimeUnit.SECONDS))
                 assertEquals(1L, complete.count)
             }
-            assertTrue("Task did not finish", complete.await(if (limited) 150 else 45, TimeUnit.SECONDS))
-            assertEquals(expectedSubmissions, submits.get())
-            assertEquals(if (expectedSubmissions > 0) 3 else 2, scoreReads.get())
-            if (verificationFails || finalReadFails) assertNull(reported) else assertEquals(credited, reported)
+            assertTrue("Task did not finish", complete.await(timeoutSeconds, TimeUnit.SECONDS))
+            if (finalFailure) assertNull(reported) else assertEquals(credited, reported)
             assertEquals(credited, TaskRunRepository.state.value.totalGained)
             assertFalse(TaskRunRepository.state.value.logs.any { it.contains("成功 +10") })
         } finally {

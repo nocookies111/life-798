@@ -189,33 +189,128 @@ class TaskForegroundService : Service() {
         runGeneration: Int,
         done: (Int?) -> Unit
     ) {
-        loadPlatformTaskData(account, false, runGeneration) { mainData ->
-            loadPlatformTaskData(account, true, runGeneration) appLoaded@{ appData ->
-                if (mainData == null && appData == null) {
-                    TaskRunRepository.updateLane(laneId = laneId, currentTask = "任务列表获取失败", phase = TaskLanePhase.FAILED)
-                    done(null)
-                    return@appLoaded
+        loadActivePlatformData(account, runGeneration) { mainData, appData ->
+            if (mainData == null && appData == null) {
+                TaskRunRepository.updateLane(laneId = laneId, currentTask = "任务列表获取失败", phase = TaskLanePhase.FAILED)
+                done(null)
+                return@loadActivePlatformData
+            }
+            val activeAccount = Account.fromJson(account.toJson())
+            activeAccount.retainLoadedPlatforms(mainData, appData)
+            val data = mainData ?: requireNotNull(appData)
+            val points = TaskPointsTracker(TaskMissionPlanner.progress(data).totalScore)
+
+            fun startPass(main: JSONObject?, app: JSONObject?) {
+                runAccountMissionPasses(
+                    activeAccount, main, app, points, laneId, runGeneration,
+                    pass = 1, blockedKeys = emptySet(), done = done
+                )
+            }
+
+            TaskRunRepository.updateLane(laneId = laneId, currentTask = "检查每日签到", phase = TaskLanePhase.SIGNING_IN)
+            runDailySignInIfNeeded(activeAccount, data, points, laneId, runGeneration) { outcome ->
+                if (outcome != DailySignInOutcome.SUCCEEDED) {
+                    startPass(mainData, appData)
+                    return@runDailySignInIfNeeded
                 }
-                // 仅保留本轮读取成功的平台，避免过期的小程序凭据阻断 App 签到和任务。
-                val activeAccount = Account.fromJson(account.toJson()).apply {
-                    if (mainData == null) token = ""
-                    if (appData == null) appToken = ""
-                }
-                val data = mainData ?: requireNotNull(appData)
-                val points = TaskPointsTracker(TaskMissionPlanner.progress(data).totalScore)
-                val missions = TaskMissionPlanner.merge(mainData?.optJSONArray("missions"), appData?.optJSONArray("missions"))
-                val mainCounts = mainData?.let(TaskMissionPlanner::progress)?.completed.orEmpty()
-                val appCounts = appData?.let(TaskMissionPlanner::progress)?.completed.orEmpty()
-                val counts = missions.associate { it.refId to
-                    ((if (it.platform == TaskPlatform.MAIN) mainCounts else appCounts)[it.refId] ?: 0) }
-                val work = TaskMissionPlanner.buildWork(missions, counts)
-                TaskRunRepository.updateLane(laneId = laneId, currentTask = "检查每日签到", phase = TaskLanePhase.SIGNING_IN)
-                runDailySignInIfNeeded(activeAccount, data, points, laneId, runGeneration) {
-                    appendTaskLog("  待执行 ${work.size} 次任务（按服务端当天限额）")
-                    runMissionItems(activeAccount, work, 0, points, laneId, runGeneration) {
+                // 服务端可能在签到时才重置当天限额，积分基线仍沿用签到前的值。
+                TaskRunRepository.updateLane(laneId = laneId, currentTask = "签到完成，刷新任务列表", phase = TaskLanePhase.LOADING_MISSIONS)
+                loadActivePlatformData(activeAccount, runGeneration) { refreshedMain, refreshedApp ->
+                    if (refreshedMain == null && refreshedApp == null) {
                         verifyAccountIncrease(activeAccount, points, laneId, runGeneration, finalCheck = true, done = done)
+                    } else {
+                        activeAccount.retainLoadedPlatforms(refreshedMain, refreshedApp)
+                        startPass(refreshedMain, refreshedApp)
                     }
                 }
+            }
+        }
+    }
+
+    private fun Account.retainLoadedPlatforms(main: JSONObject?, app: JSONObject?) {
+        if (main == null) token = ""
+        if (app == null) appToken = ""
+    }
+
+    private fun loadActivePlatformData(
+        account: Account,
+        runGeneration: Int,
+        done: (JSONObject?, JSONObject?) -> Unit
+    ) {
+        loadPlatformTaskData(account, false, runGeneration) { main ->
+            loadPlatformTaskData(account, true, runGeneration) { app -> done(main, app) }
+        }
+    }
+
+    private fun runAccountMissionPasses(
+        activeAccount: Account,
+        mainData: JSONObject?,
+        appData: JSONObject?,
+        points: TaskPointsTracker,
+        laneId: Int,
+        runGeneration: Int,
+        pass: Int,
+        blockedKeys: Set<TaskMissionKey>,
+        done: (Int?) -> Unit
+    ) {
+        if (!isActive(runGeneration)) return
+        fun finishAccount() {
+            verifyAccountIncrease(activeAccount, points, laneId, runGeneration, finalCheck = true, done = done)
+        }
+
+        val missions = TaskMissionPlanner.merge(mainData?.optJSONArray("missions"), appData?.optJSONArray("missions"))
+        val mainCounts = mainData?.let(TaskMissionPlanner::progress)?.completed.orEmpty()
+        val appCounts = appData?.let(TaskMissionPlanner::progress)?.completed.orEmpty()
+        val beforeCounts = TaskAccountPassPlanner.countByKey(missions, mainCounts, appCounts)
+        val work = TaskAccountPassPlanner.buildRunnableWork(missions, mainCounts, appCounts, blockedKeys)
+        if (pass == 1 || work.isNotEmpty()) {
+            appendTaskLog("  待执行 ${work.size} 次任务（按服务端当天限额）")
+        }
+        if (work.isEmpty()) return finishAccount()
+
+        val attemptedKeys = mutableSetOf<TaskMissionKey>()
+        val permanentlyFailedKeys = mutableSetOf<TaskMissionKey>()
+        runMissionItems(activeAccount, work, 0, points, laneId, runGeneration, attemptedKeys, permanentlyFailedKeys) {
+            if (!activeAccount.hasToken() && !activeAccount.hasAppToken()) {
+                return@runMissionItems finishAccount()
+            }
+            TaskRunRepository.updateLane(laneId = laneId, currentTask = "复查任务完成进度", phase = TaskLanePhase.LOADING_MISSIONS)
+            loadActivePlatformData(activeAccount, runGeneration) { main, app ->
+                if (main == null && app == null) return@loadActivePlatformData finishAccount()
+                activeAccount.retainLoadedPlatforms(main, app)
+                val decision = TaskAccountPassPlanner.decideNextPass(
+                    completedPass = pass,
+                    beforeCounts = beforeCounts,
+                    afterMissions = TaskMissionPlanner.merge(main?.optJSONArray("missions"), app?.optJSONArray("missions")),
+                    afterMainCounts = main?.let(TaskMissionPlanner::progress)?.completed.orEmpty(),
+                    afterAppCounts = app?.let(TaskMissionPlanner::progress)?.completed.orEmpty(),
+                    summary = TaskPassExecutionSummary(attemptedKeys, permanentlyFailedKeys),
+                    existingBlockedKeys = blockedKeys
+                )
+                val prefix = "  [${activeAccount.phone}]"
+                val remaining = decision.unfinishedCount
+                if (decision.shouldContinue) {
+                    appendTaskLog("$prefix 复查发现仍有 $remaining 次任务未完成，继续第 ${pass + 1} 轮执行")
+                    postDelayed(ACCOUNT_GAP_MILLIS, runGeneration) {
+                        runAccountMissionPasses(
+                            activeAccount, main, app, points, laneId, runGeneration,
+                            pass = pass + 1, blockedKeys = decision.blockedKeys, done = done
+                        )
+                    }
+                    return@loadActivePlatformData
+                }
+                when (requireNotNull(decision.stopReason)) {
+                    TaskPassStopReason.ALL_COMPLETED -> appendTaskLog("$prefix 复查确认今日任务已全部完成")
+                    TaskPassStopReason.MAX_PASSES_REACHED -> {
+                        hadFailures = true
+                        appendTaskLog("$prefix 已达最大复查轮数，仍有 $remaining 次任务未完成，已停止继续执行")
+                    }
+                    TaskPassStopReason.STALLED_OR_BLOCKED -> {
+                        hadFailures = true
+                        appendTaskLog("$prefix 复查仍有 $remaining 次任务未推进，已停止重复执行")
+                    }
+                }
+                finishAccount()
             }
         }
     }
@@ -294,13 +389,15 @@ class TaskForegroundService : Service() {
         }
     }
 
+    private enum class DailySignInOutcome { SKIPPED, SUCCEEDED, FAILED }
+
     private fun runDailySignInIfNeeded(
         account: Account,
         data: JSONObject?,
         points: TaskPointsTracker,
         laneId: Int,
         runGeneration: Int,
-        done: () -> Unit
+        done: (DailySignInOutcome) -> Unit
     ) {
         if (!isActive(runGeneration)) return
         val dailyRsp = data?.optJSONObject("dailyRSP")
@@ -333,11 +430,11 @@ class TaskForegroundService : Service() {
         when {
             plan.adId.isBlank() -> {
                 appendTaskLog("  [${account.phone}] 每日签到: 无签到数据，跳过")
-                done()
+                done(DailySignInOutcome.SKIPPED)
             }
             plan.alreadySigned -> {
                 appendTaskLog("  [${account.phone}] 每日签到: 今日已签到")
-                done()
+                done(DailySignInOutcome.SKIPPED)
             }
             else -> {
                 appendTaskLog("  [${account.phone}] 每日签到: 未签到，优先执行")
@@ -353,14 +450,14 @@ class TaskForegroundService : Service() {
         laneId: Int,
         runGeneration: Int,
         retry: Boolean,
-        done: () -> Unit
+        done: (DailySignInOutcome) -> Unit
     ) {
         if (!isActive(runGeneration)) return
         val token = if (account.hasToken()) account.token else account.appToken
         if (token.isNullOrBlank()) {
             hadFailures = true
             appendTaskLog("    [${account.phone}] 签到失败: 无可用 Token，继续任务")
-            done()
+            done(DailySignInOutcome.FAILED)
             return
         }
 
@@ -377,7 +474,9 @@ class TaskForegroundService : Service() {
                     when {
                         json?.optInt("code", -999) == 0 -> {
                             appendTaskLog("    [${account.phone}] 签到请求成功，到账待核验" + if (retry) "（重试）" else "")
-                            verifyAccountIncrease(account, points, laneId, runGeneration) { done() }
+                            verifyAccountIncrease(account, points, laneId, runGeneration) {
+                                done(DailySignInOutcome.SUCCEEDED)
+                            }
                         }
                         json?.optInt("code", -999) == -98 && !retry -> {
                             appendTaskLog("    [${account.phone}] 签到频率限制，60秒后重试一次")
@@ -407,7 +506,7 @@ class TaskForegroundService : Service() {
                                 if (account.hasToken()) account.token = "" else account.appToken = ""
                             }
                             appendTaskLog("    [${account.phone}] 签到失败: $reason，继续任务")
-                            done()
+                            done(DailySignInOutcome.FAILED)
                         }
                     }
                 }
@@ -422,6 +521,8 @@ class TaskForegroundService : Service() {
         points: TaskPointsTracker,
         laneId: Int,
         runGeneration: Int,
+        attemptedKeys: MutableSet<TaskMissionKey>,
+        permanentlyFailedKeys: MutableSet<TaskMissionKey>,
         retry: Boolean = false,
         done: () -> Unit
     ) {
@@ -431,13 +532,20 @@ class TaskForegroundService : Service() {
             return
         }
 
+        fun runAt(nextIndex: Int, retry: Boolean = false) {
+            runMissionItems(
+                account, work, nextIndex, points, laneId, runGeneration,
+                attemptedKeys, permanentlyFailedKeys, retry, done
+            )
+        }
+
         val item = work[index]
         val token = if (item.platform == TaskPlatform.APP) account.appToken else account.token
         if (token.isNullOrBlank()) {
             val nextIndex = (index + 1 until work.size).firstOrNull {
                 work[it].platform != item.platform
             } ?: work.size
-            runMissionItems(account, work, nextIndex, points, laneId, runGeneration, done = done)
+            runAt(nextIndex)
             return
         }
         val round = if (item.total > 1) " (${item.round}/${item.total})" else ""
@@ -451,6 +559,8 @@ class TaskForegroundService : Service() {
         appendTaskLog("  [${index + 1}/${work.size}] $platformName ${item.name} +${item.score}分$round")
         val delay = taskRateLimiter.reserveDelayMillis(token, System.currentTimeMillis())
         postDelayed(delay, runGeneration) {
+            val key = TaskMissionKey(item.platform, item.refId)
+            attemptedKeys += key
             IlifeApi.scoreSendWithToken(token, account.uid, item.refId, item.score, item.platform == TaskPlatform.APP) { json, err ->
                 onMain {
                     if (!isActive(runGeneration)) return@onMain
@@ -462,7 +572,7 @@ class TaskForegroundService : Service() {
                             phase = TaskLanePhase.WAITING
                         )
                         postDelayed(MISSION_GAP_MILLIS, runGeneration) {
-                            runMissionItems(account, work, nextIndex, points, laneId, runGeneration, done = done)
+                            runAt(nextIndex)
                         }
                     }
                     when {
@@ -492,20 +602,12 @@ class TaskForegroundService : Service() {
                                 phase = TaskLanePhase.WAITING
                             )
                             postDelayed(RETRY_DELAY_MILLIS, runGeneration) {
-                                runMissionItems(
-                                    account,
-                                    work,
-                                    index,
-                                    points,
-                                    laneId,
-                                    runGeneration,
-                                    retry = true,
-                                    done = done
-                                )
+                                runAt(index, retry = true)
                             }
                             return@onMain
                         }
                         json.optInt("code", -999) == -98 -> {
+                            permanentlyFailedKeys += key
                             hadFailures = true
                             nextIndex = (index + 1 until work.size).firstOrNull {
                                 work[it].platform != item.platform || work[it].refId != item.refId
@@ -521,6 +623,7 @@ class TaskForegroundService : Service() {
                             appendTaskLog("    [${account.phone}] " + TokenValidity.expiredMessage(json, item.platform == TaskPlatform.APP) + "；跳过该平台剩余任务")
                         }
                         else -> {
+                            permanentlyFailedKeys += key
                             hadFailures = true
                             appendTaskLog(
                                 "    [${account.phone}] $platformName ${item.name}$round：" +

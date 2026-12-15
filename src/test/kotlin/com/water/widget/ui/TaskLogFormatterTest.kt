@@ -5,6 +5,20 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TaskLogFormatterTest {
+    @Test fun recheckMessagesStayUnderTheirAccount() {
+        val messages = listOf(
+            "复查发现仍有 2 次任务未完成，继续第 2 轮执行",
+            "复查确认今日任务已全部完成"
+        )
+        val logs = messages.fold(emptyList<String>()) { lines, message ->
+            TaskLogFormatter.append(lines, "  [测试账号] $message")
+        }
+        assertEquals(
+            listOf(TaskLogGroup("测试账号", messages.asReversed())),
+            TaskLogFormatter.groupByAccount(logs)
+        )
+    }
+
     @Test fun technicalMessagesHavePlainLanguageWithoutChangingConfirmedMeaning() {
         assertEquals("正在确认积分到账", TaskLogFormatter.readableText("核验累计积分变化"))
         assertEquals("签到请求成功，等待确认到账", TaskLogFormatter.readableText("签到请求成功，到账待核验"))
