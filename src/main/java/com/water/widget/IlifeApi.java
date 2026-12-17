@@ -109,7 +109,7 @@ public class IlifeApi {
         } catch (JSONException e) {
             throw new IllegalStateException("无法创建短信请求", e);
         }
-        if (asApp) requestApp("POST", "/acc/login/code", body, null, "3.1.9", cb);
+        if (asApp) requestApp("POST", "/acc/login/code", body, null, OfficialProtocol.APP, cb);
         else post("/acc/login/code", body, null, cb);
     }
 
@@ -131,13 +131,14 @@ public class IlifeApi {
                 body.put("un", phone);
                 String url = GATEWAY + "/acc/login";
                 if (asApp) {
-                    url += "?sign=" + Signer.signAppLogin(phone, smsCode, BuildConfig.APP_SIGN_SALT);
+                    long serverTime = System.currentTimeMillis() + appServerTimeOffsetMillis;
+                    url += "?sign=" + ProtocolSign.login(phone, smsCode, serverTime);
                 } else {
                     body.put("openCode", "");
                     body.put("cid", CID);
                 }
                 String resp = httpRawApp("POST", url, body.toString(), null,
-                        asApp ? "1,1" : "1,5", asApp ? "3.1.9" : "2.0.83");
+                        asApp ? "1,1" : "1,5", asApp ? OfficialProtocol.APP : OfficialProtocol.MINI_LOGIN);
                 cb.onResult(new JSONObject(resp), null);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
@@ -167,7 +168,7 @@ public class IlifeApi {
         new Thread(() -> {
             try {
                 String body = httpRawApp("GET", GATEWAY + "/acc/score/mission-lst", null, token,
-                        useApp ? "1,1" : "1,5", useApp ? "3.1.9" : "2.0.178");
+                        useApp ? "1,1" : "1,5", useApp ? OfficialProtocol.APP : OfficialProtocol.MINI_TASK);
                 cb.onResult(new JSONObject(body), null);
             } catch (Exception e) {
                 cb.onResult(null, e.getMessage());
@@ -208,7 +209,8 @@ public class IlifeApi {
         new Thread(() -> {
             final JSONObject result;
             try {
-                String body = httpRaw("GET", GATEWAY + "/acc/view-info", null, token);
+                String body = httpRawApp("GET", GATEWAY + "/acc/view-info", null, token,
+                        "1,1", OfficialProtocol.APP);
                 result = new JSONObject(body);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
@@ -225,7 +227,7 @@ public class IlifeApi {
                 String effectiveUid = uid;
                 if (effectiveUid == null || effectiveUid.isEmpty()) {
                     JSONObject info = new JSONObject(httpRawApp("GET", GATEWAY + "/acc/view-info",
-                            null, appToken, "1,1", "3.1.9"));
+                            null, appToken, "1,1", OfficialProtocol.APP));
                     if (info.optInt("code", -999) != 0) {
                         cb.onResult(info, null);
                         return;
@@ -240,7 +242,7 @@ public class IlifeApi {
                 String signature = Signer.signApp("", appToken, effectiveUid, BuildConfig.APP_SIGN_SALT,
                         System.currentTimeMillis() + appServerTimeOffsetMillis);
                 String response = httpRawApp("GET", GATEWAY + "/acc/stat?sign=" + signature,
-                        null, appToken, "1,1", "3.1.9");
+                        null, appToken, "1,1", OfficialProtocol.APP);
                 cb.onResult(new JSONObject(response), null);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
@@ -274,12 +276,19 @@ public class IlifeApi {
         }).start();
     }
 
-    /** 用指定 token 获取积分明细。 */
+    /** 用指定 token 获取积分明细。未说明通道时保持小程序请求头。 */
     public static void scoreLstWithToken(final String token, final JsonCallback cb) {
+        scoreLstWithToken(token, false, cb);
+    }
+
+    /** useApp 为 true 时跟随 App 通道，避免把 App token 固定发成 1,5。 */
+    public static void scoreLstWithToken(final String token, final boolean useApp, final JsonCallback cb) {
         new Thread(() -> {
             final JSONObject result;
             try {
-                String body = httpRaw("GET", GATEWAY + "/acc/score/score-lst?page=0&size=200&hasCount=1", null, token);
+                String body = httpRawApp("GET", GATEWAY + "/acc/score/score-lst?page=0&size=200&hasCount=1",
+                        null, token, useApp ? "1,1" : "1,5",
+                        useApp ? OfficialProtocol.APP : OfficialProtocol.MINI_TASK);
                 result = new JSONObject(body);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
@@ -312,7 +321,7 @@ public class IlifeApi {
         new Thread(() -> {
             try {
                 String body = httpRawApp("GET", GATEWAY + "/acc/score/acc-score", null, token,
-                        useApp ? "1,1" : "1,5", useApp ? "3.1.9" : "2.0.178");
+                        useApp ? "1,1" : "1,5", useApp ? OfficialProtocol.APP : OfficialProtocol.MINI_TASK);
                 cb.onResult(new JSONObject(body), null);
             } catch (java.io.IOException | org.json.JSONException e) {
                 cb.onResult(null, e.getMessage());
@@ -467,10 +476,10 @@ public class IlifeApi {
     private static String postScore(String token, String uid, String adId,
                                     JSONObject body, boolean useApp) throws Exception {
         if (useApp) {
-            String signature = Signer.signApp(adId, token, uid, BuildConfig.APP_SIGN_SALT,
+            String signature = ProtocolSign.score(adId, token, uid,
                     System.currentTimeMillis() + appServerTimeOffsetMillis);
             String url = GATEWAY + "/acc/score/score-send?sign=" + signature + "&s=1";
-            return httpRawApp("POST", url, body.toString(), token, "1,1", "3.1.9");
+            return httpRawApp("POST", url, body.toString(), token, "1,1", OfficialProtocol.APP);
         }
         String signature = Signer.signMini(adId, token, uid, BuildConfig.MINI_SIGN_SALT,
                 System.currentTimeMillis());
@@ -508,6 +517,44 @@ public class IlifeApi {
         }).start();
     }
 
+    /**
+     * 设置服务端账号的「使用积分」偏好。
+     *
+     * 原版链路：BaseDeviceDetailActivity.Y0(int) → POST /acc/upt body {useScore:0|1}。
+     * 这是账号偏好位，不是积分余额，也不改 dev/start 的 ptype；服务端在结算时据此抵扣积分。
+     * 只提交被修改的字段，不携带其他账号信息；App 通道（1,1）无签名要求。
+     *
+     * @param enabled true 写 1（使用积分），false 写 0
+     */
+    public static void setUseScore(final String appToken, final boolean enabled, final JsonCallback cb) {
+        new Thread(() -> {
+            if (appToken == null || appToken.isEmpty()) {
+                cb.onResult(null, "需要用水登录信息，请先完成用水登录");
+                return;
+            }
+            final JSONObject result;
+            try {
+                JSONObject body = new JSONObject();
+                body.put("useScore", enabled ? 1 : 0);
+                String response = httpRawApp("POST", GATEWAY + "/acc/upt", body.toString(),
+                        appToken, "1,1", OfficialProtocol.APP);
+                result = new JSONObject(response);
+            } catch (java.io.IOException | JSONException e) {
+                cb.onResult(null, e.getMessage());
+                return;
+            }
+            cb.onResult(result, null);
+        }).start();
+    }
+
+    /**
+     * 读取服务端账号主数据（原始 master 响应），由调用方解析 data.account.useScore。
+     * 不在本方法内裁剪字段，便于 UseScoreSync 对响应信封做统一判定。
+     */
+    public static void readUseScore(final String appToken, final JsonCallback cb) {
+        masterWithToken(appToken, true, cb);
+    }
+
     public static void devStart(Context ctx, final String did, final TextCallback cb) {
         new Thread(() -> {
             Account acc = AccountStore.getCurrent(ctx);
@@ -515,17 +562,13 @@ public class IlifeApi {
                 cb.onResult(null, "未登录");
                 return;
             }
-            // 设备控制需要使用设备控制登录信息（ApplicationType=1,1）。
-            // 账户服务登录信息（1,5）无法用于设备控制。
-            boolean useApp = acc.hasAppToken();
-            String token = useApp ? acc.appToken : acc.token;
-            String appType = useApp ? "1,1" : "1,5";
-            String url = GATEWAY + "/dev/start?did=" + enc(did)
-                    + "&upgrade=true&ptype=91&rcp=false";
+            if (!acc.hasAppToken()) {
+                cb.onResult(null, "需要设备控制登录信息，请先在账户中添加");
+                return;
+            }
             final JSONObject json;
             try {
-                String body = httpRawApp("GET", url, null, token, appType, useApp ? "3.1.9" : "2.0.83");
-                json = new JSONObject(body);
+                json = executeDeviceCommand(acc.appToken, acc.uid, did, true);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
                 return;
@@ -537,7 +580,7 @@ public class IlifeApi {
             } else if (code == -99) {
                 cb.onResult(null, "TOKEN_EXPIRED");
             } else if (code == -21) {
-                cb.onResult(null, useApp ? DEVICE_LOGIN_REJECTED_MESSAGE : "需要设备控制登录信息，请先在账户中添加");
+                cb.onResult(null, DEVICE_LOGIN_REJECTED_MESSAGE);
             } else if (code == -88) {
                 cb.onResult(null, "未签约代扣协议，请在服务端完成签约后再使用");
             } else if (code == -87) {
@@ -564,17 +607,24 @@ public class IlifeApi {
             final String did,
             final TextCallback cb
     ) {
+        devStartWithToken(appToken, "", did, cb);
+    }
+
+    /** uid 为空时先读取账号信息，再用该响应校准后的服务端时间签名。 */
+    public static void devStartWithToken(
+            final String appToken,
+            final String uid,
+            final String did,
+            final TextCallback cb
+    ) {
         new Thread(() -> {
             if (appToken == null || appToken.isEmpty()) {
                 cb.onResult(null, "需要设备控制登录信息，请先在账户中添加");
                 return;
             }
-            String url = GATEWAY + "/dev/start?did=" + enc(did)
-                    + "&upgrade=true&ptype=91&rcp=false";
             final JSONObject json;
             try {
-                String body = httpRawApp("GET", url, null, appToken, "1,1", "3.1.9");
-                json = new JSONObject(body);
+                json = executeDeviceCommand(appToken, uid, did, true);
             } catch (java.io.IOException | JSONException e) {
                 cb.onResult(null, e.getMessage());
                 return;
@@ -611,12 +661,23 @@ public class IlifeApi {
             cb.onResult(null, "请先完成设备登录");
             return;
         }
-        devEndWithToken(account.appToken, did, cb);
+        devEndWithToken(account.appToken, account.uid, did, cb);
     }
 
     /** 使用调用时冻结的设备登录信息结束使用，不自动重试。 */
     public static void devEndWithToken(final String appToken, final String did, final TextCallback cb) {
-        requestApp("GET", "/dev/end?did=" + enc(did) + "&rcp=false", null, appToken, "3.1.9", (json, err) -> {
+        devEndWithToken(appToken, "", did, cb);
+    }
+
+    public static void devEndWithToken(final String appToken, final String uid, final String did, final TextCallback cb) {
+        new Thread(() -> {
+            final JSONObject json;
+            try {
+                json = executeDeviceCommand(appToken, uid, did, false);
+            } catch (java.io.IOException | JSONException e) {
+                cb.onResult(null, e.getMessage());
+                return;
+            }
             if (json == null) {
                 cb.onResult(null, "未能确认停止结果，请检查设备状态后再操作");
                 return;
@@ -629,13 +690,79 @@ public class IlifeApi {
             } else {
                 cb.onResult(null, json.optString("msg", "停止失败（" + code + "）"));
             }
-        });
+        }).start();
+    }
+
+    private static JSONObject executeDeviceCommand(String token, String uid, String did, boolean start)
+            throws java.io.IOException, JSONException {
+        String effectiveUid = uid == null ? "" : uid;
+        if (effectiveUid.length() < 8 || appServerTimeOffsetMillis == 0L) {
+            JSONObject info = new JSONObject(httpRawApp("GET", GATEWAY + "/acc/view-info",
+                    null, token, "1,1", OfficialProtocol.APP));
+            if (info.optInt("code", -999) != 0) {
+                throw new java.io.IOException(info.optString("msg", "无法读取账号标识，不能签名"));
+            }
+            if (effectiveUid.length() < 8) {
+                JSONObject data = info.optJSONObject("data");
+                effectiveUid = data != null ? data.optString("id", "") : "";
+            }
+        }
+        if (effectiveUid.length() < 8) {
+            throw new java.io.IOException("无法签名：缺少账号标识，请重新完成用水登录");
+        }
+        java.util.LinkedHashMap<String, String> query = new java.util.LinkedHashMap<>();
+        query.put("did", did);
+        if (start) {
+            query.put("upgrade", "true");
+            query.put("ptype", "91");
+            query.put("rcp", "false");
+            query.put("cnt", "1");
+        } else {
+            query.put("rcp", "false");
+        }
+        long serverTime = System.currentTimeMillis() + appServerTimeOffsetMillis;
+        String endpoint = start ? ProtocolSign.START : ProtocolSign.END;
+        String sign = ProtocolSign.device(query, token, effectiveUid, endpoint, serverTime);
+        if (sign == null) {
+            throw new java.io.IOException("无法签名：缺少服务端时间或登录信息");
+        }
+        StringBuilder url = new StringBuilder(GATEWAY).append(start ? "/dev/start" : "/dev/end").append('?');
+        boolean first = true;
+        for (java.util.Map.Entry<String, String> entry : query.entrySet()) {
+            if (!first) url.append('&');
+            first = false;
+            url.append(entry.getKey()).append('=').append(enc(entry.getValue()));
+        }
+        url.append("&sign=").append(enc(sign));
+        return new JSONObject(httpRawApp("GET", url.toString(), null, token, "1,1", OfficialProtocol.APP));
+    }
+
+    /**
+     * 查询设备实时状态（App 通道）。用于在运行中确认设备侧退出/待机。
+     * GET /ui/app/dev/status?did=&more=false，响应中的 device 只含局部字段。
+     */
+    public static void deviceStatus(final String appToken, final String did, final JsonCallback cb) {
+        new Thread(() -> {
+            if (appToken == null || appToken.isEmpty()) {
+                cb.onResult(null, "需要设备控制登录信息，请先在账户中添加");
+                return;
+            }
+            final JSONObject json;
+            try {
+                String url = GATEWAY + "/ui/app/dev/status?did=" + enc(did) + "&more=false";
+                String body = httpRawApp("GET", url, null, appToken, "1,1", OfficialProtocol.APP);
+                json = new JSONObject(body);
+            } catch (java.io.IOException | JSONException e) {
+                cb.onResult(null, e.getMessage());
+                return;
+            }
+            cb.onResult(json, null);
+        }).start();
     }
 
     /** 添加或移除账户收藏设备。remove=true 表示移除。 */
     public static void deviceFavorite(Context ctx, final String did, final boolean remove,
-                                      final TextCallback cb) {
-        Account acc = AccountStore.getCurrent(ctx);
+                                      final TextCallback cb) {        Account acc = AccountStore.getCurrent(ctx);
         new Thread(() -> {
             if (acc == null || (!acc.hasToken() && !acc.hasAppToken())) {
                 cb.onResult(null, "未登录");
@@ -701,7 +828,7 @@ public class IlifeApi {
     private static void requestApp(final String method, final String path,
                                    final JSONObject body, final String appToken,
                                    final JsonCallback cb) {
-        requestApp(method, path, body, appToken, "3.1.9", cb);
+        requestApp(method, path, body, appToken, OfficialProtocol.APP, cb);
     }
 
     private static void requestApp(final String method, final String path,
@@ -736,7 +863,7 @@ public class IlifeApi {
     private static String httpRawApp(String method, String urlStr, String body,
                                      String token, String appType) throws java.io.IOException {
         return httpRawApp(method, urlStr, body, token, appType,
-                "1,1".equals(appType) ? "3.1.9" : "2.0.83");
+                "1,1".equals(appType) ? OfficialProtocol.APP : OfficialProtocol.MINI_LOGIN);
     }
 
     private static String httpRawApp(String method, String urlStr, String body,
@@ -746,8 +873,8 @@ public class IlifeApi {
             c.setRequestMethod(method);
             c.setConnectTimeout(15000);
             c.setReadTimeout(15000);
-            c.setRequestProperty("User-Agent", "1,1".equals(appType) && "3.1.9".equals(version)
-                    ? "Android_ilife798_3.1.9" : UA);
+            c.setRequestProperty("User-Agent", "1,1".equals(appType) && OfficialProtocol.APP.equals(version)
+                    ? OfficialProtocol.APP_UA : UA);
             c.setRequestProperty("Content-Type", "application/json");
             c.setRequestProperty("ApplicationType", appType);
             // 服务端 API 版本，与本应用版本独立；与项目青龙脚本保持一致。
@@ -764,7 +891,7 @@ public class IlifeApi {
                 os.close();
             }
             int http = c.getResponseCode();
-            if ("1,1".equals(appType) && "3.1.9".equals(version) && c.getDate() > 0L) {
+            if ("1,1".equals(appType) && OfficialProtocol.APP.equals(version) && c.getDate() > 0L) {
                 appServerTimeOffsetMillis = c.getDate() - System.currentTimeMillis();
             }
             BufferedReader rd = new BufferedReader(new InputStreamReader(

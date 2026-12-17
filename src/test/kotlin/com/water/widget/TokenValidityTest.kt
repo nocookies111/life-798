@@ -8,7 +8,7 @@ class TokenValidityTest {
     @Test fun onlyLoginRejectionIsSeparatedFromOtherFailures() {
         assertEquals(TokenValidity.VALID, TokenValidity.from(JSONObject("""{"code":0}""")))
         assertEquals(TokenValidity.EXPIRED, TokenValidity.from(JSONObject("""{"code":-99}""")))
-        assertEquals(TokenValidity.FAILED, TokenValidity.from(JSONObject("""{"code":-98}""")))
+        assertEquals(TokenValidity.LIMITED, TokenValidity.from(JSONObject("""{"code":-98}""")))
         assertEquals(TokenValidity.FAILED, TokenValidity.from(null))
         assertEquals(TokenValidity.FAILED, TokenValidity.from(JSONObject()))
     }

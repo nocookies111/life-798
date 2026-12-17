@@ -11,8 +11,8 @@ class LoginUiStateFactoryTest {
         val state = LoginUiStateFactory.from(LoginPlatform.ALIPAY, false, false, "13800000000", "", "")
 
         assertEquals("积分登录", state.platformTitle)
-        assertEquals("可选：领取支付宝积分任务，获得更多积分", state.platformDescription)
-        assertEquals("完成积分登录", state.actionLabel)
+        assertEquals("支付宝小程序授权不可用。这里仍走用水登录，不需要单独授权", state.platformDescription)
+        assertEquals("完成用水登录", state.actionLabel)
         assertTrue(state.canLoadCaptcha)
         assertFalse(state.canSendSms)
         assertFalse(state.canLogin)
@@ -23,7 +23,7 @@ class LoginUiStateFactoryTest {
         val state = LoginUiStateFactory.from(LoginPlatform.APP, true, true, "13800000000", "1234", "1234")
 
         assertEquals("用水登录", state.platformTitle)
-        assertEquals("接水、钱包和 App 积分任务需要此项登录", state.platformDescription)
+        assertEquals("接水、钱包和 App 积分任务都使用这项登录", state.platformDescription)
         assertEquals("完成用水登录", state.actionLabel)
         assertTrue(state.canSendSms)
         assertTrue(state.canLogin)

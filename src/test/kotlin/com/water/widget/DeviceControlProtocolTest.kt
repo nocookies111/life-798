@@ -48,37 +48,67 @@ class DeviceControlProtocolTest {
     }
 
     @Test fun startUsesOfficialHeadersWithoutChangingPaymentParameters() {
-        val request = capture { done ->
-            IlifeApi.devStartWithToken("offline-app", "offline-device") { _, error -> done(error) }
+        val before = System.currentTimeMillis()
+        val lookup = capture { done ->
+            IlifeApi.devStartWithToken("offline-app", "offline-user-id", "offline-device") { _, error -> done(error) }
         }
+        val after = System.currentTimeMillis()
+        assertEquals("/api/v1/acc/view-info", lookup.url.path)
+        val request = requests.remove()
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertEquals("offline-app", request.getRequestProperty("Authorization"))
         assertEquals("GET", request.requestMethod)
         assertEquals("/api/v1/dev/start", request.url.path)
-        assertEquals("did=offline-device&upgrade=true&ptype=91&rcp=false", request.url.query)
+        val prefix = "did=offline-device&upgrade=true&ptype=91&rcp=false&cnt=1&sign="
+        assertTrue(request.url.query.startsWith(prefix))
+        val expected = listOf(before, after).map {
+            ProtocolSign.device(
+                linkedMapOf(
+                    "did" to "offline-device",
+                    "upgrade" to "true",
+                    "ptype" to "91",
+                    "rcp" to "false",
+                    "cnt" to "1"
+                ),
+                "offline-app", "offline-user-id", ProtocolSign.START, it
+            )
+        }
+        assertTrue(request.url.query.removePrefix(prefix) in expected)
     }
 
     @Test fun stopUsesOfficialHeadersWithoutChangingStopParameters() {
-        val request = capture { done ->
-            IlifeApi.devEndWithToken("offline-app", "offline-device") { _, error -> done(error) }
+        val before = System.currentTimeMillis()
+        val lookup = capture { done ->
+            IlifeApi.devEndWithToken("offline-app", "offline-user-id", "offline-device") { _, error -> done(error) }
         }
+        val after = System.currentTimeMillis()
+        assertEquals("/api/v1/acc/view-info", lookup.url.path)
+        val request = requests.remove()
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertEquals("offline-app", request.getRequestProperty("Authorization"))
         assertEquals("GET", request.requestMethod)
         assertEquals("/api/v1/dev/end", request.url.path)
-        assertEquals("did=offline-device&rcp=false", request.url.query)
+        val prefix = "did=offline-device&rcp=false&sign="
+        assertTrue(request.url.query.startsWith(prefix))
+        val expected = listOf(before, after).map {
+            ProtocolSign.device(
+                linkedMapOf("did" to "offline-device", "rcp" to "false"),
+                "offline-app", "offline-user-id", ProtocolSign.END, it
+            )
+        }
+        assertTrue(request.url.query.removePrefix(prefix) in expected)
     }
 
     @Test fun walletUsesOfficialAppProtocol() {
         val request = capture { done ->
             IlifeApi.walletOwnerWithToken("offline-app") { _, error -> done(error) }
         }
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertEquals("/api/v1/acc/wallet/owner", request.url.path)
     }
 
@@ -89,8 +119,8 @@ class DeviceControlProtocolTest {
         assertEquals("POST", request.requestMethod)
         assertEquals("/api/v1/acc/login/code", request.url.path)
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertNull(request.getRequestProperty("Authorization"))
         val body = JSONObject(request.body.toString("UTF-8"))
         assertEquals(3, body.length())
@@ -110,12 +140,12 @@ class DeviceControlProtocolTest {
         calls.forEach { call ->
             val request = capture { done -> call(IlifeApi.JsonCallback { _, error -> done(error) }) }
             assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-            assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-            assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+            assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+            assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         }
         val mini = capture { done -> IlifeApi.masterWithToken("offline-mini", false) { _, error -> done(error) } }
         assertEquals("1,5", mini.getRequestProperty("ApplicationType"))
-        assertEquals("2.0.83", mini.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.MINI_LOGIN, mini.getRequestProperty("VersionCode"))
     }
 
     @Test fun callbackProgrammingErrorsEscapeWithoutASecondCallback() {
@@ -165,21 +195,24 @@ class DeviceControlProtocolTest {
             IlifeApi.sendSms("13800000000", "graph", "captcha-key", false) { _, error -> done(error) }
         }
         assertEquals("1,5", request.getRequestProperty("ApplicationType"))
-        assertEquals("2.0.83", request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.MINI_LOGIN, request.getRequestProperty("VersionCode"))
         assertEquals("WaterWidget/${BuildConfig.VERSION_NAME} (Android)", request.getRequestProperty("User-Agent"))
         assertNull(request.url.query)
     }
 
     @Test fun appSmsLoginUsesItsVerifiedSignatureAndOnlySmsFields() {
+        val before = System.currentTimeMillis()
         val request = capture { done ->
             IlifeApi.login("13800000000", "123456", true) { _, error -> done(error) }
         }
+        val after = System.currentTimeMillis()
         assertEquals("POST", request.requestMethod)
         assertEquals("/api/v1/acc/login", request.url.path)
-        assertEquals("sign=" + Signer.signAppLogin("13800000000", "123456", BuildConfig.APP_SIGN_SALT), request.url.query)
+        val expected = listOf(before, after).map { "sign=" + ProtocolSign.login("13800000000", "123456", it) }
+        assertTrue(request.url.query in expected)
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertNull(request.getRequestProperty("Authorization"))
         val body = JSONObject(request.body.toString("UTF-8"))
         assertEquals(2, body.length())
@@ -215,8 +248,8 @@ class DeviceControlProtocolTest {
         }
         assertTrue(request.url.query in signatures)
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
-        assertEquals("Android_ilife798_3.1.9", request.getRequestProperty("User-Agent"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP_UA, request.getRequestProperty("User-Agent"))
         assertEquals("offline-app-token", request.getRequestProperty("Authorization"))
         assertEquals(0, request.body.size())
         assertTrue(requests.isEmpty())
@@ -232,7 +265,7 @@ class DeviceControlProtocolTest {
         }
         assertEquals("/api/v1/acc/view-info", lookup.url.path)
         assertEquals("1,1", lookup.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", lookup.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP, lookup.getRequestProperty("VersionCode"))
         assertEquals("offline-app-token", lookup.getRequestProperty("Authorization"))
         assertEquals("/api/v1/acc/stat", requests.remove().url.path)
         assertTrue(requests.isEmpty())
@@ -260,7 +293,7 @@ class DeviceControlProtocolTest {
         assertEquals("POST", request.requestMethod)
         assertEquals("/api/v1/acc/score/score-send", request.url.path)
         assertEquals("1,1", request.getRequestProperty("ApplicationType"))
-        assertEquals("3.1.9", request.getRequestProperty("VersionCode"))
+        assertEquals(OfficialProtocol.APP, request.getRequestProperty("VersionCode"))
         assertEquals(4, body.length())
         assertEquals("1705776998", body.getString("adId"))
         assertEquals(101, body.getInt("type"))
@@ -323,7 +356,7 @@ class DeviceControlProtocolTest {
             for (request in listOf(first, second)) {
                 assertEquals("GET", request.requestMethod)
                 assertEquals(if (useApp) "1,1" else "1,5", request.getRequestProperty("ApplicationType"))
-                assertEquals(if (useApp) "3.1.9" else "2.0.178", request.getRequestProperty("VersionCode"))
+                assertEquals(if (useApp) OfficialProtocol.APP else OfficialProtocol.MINI_TASK, request.getRequestProperty("VersionCode"))
                 assertEquals("offline-token", request.getRequestProperty("Authorization"))
             }
             assertTrue(requests.isEmpty())

@@ -15,7 +15,7 @@ import com.water.widget.ui.WaterTheme
 import org.json.JSONObject
 
 /**
- * Compose 版登录页：先完成设备登录，再按需补充积分登录。
+ * Compose 版登录页。两个入口都走 App 通道；支付宝小程序授权无法由第三方完成。
  */
 class LoginActivity : ComponentActivity() {
     private var platform = LoginPlatform.APP
@@ -105,7 +105,7 @@ class LoginActivity : ComponentActivity() {
             return
         }
         setLoading(true)
-        IlifeApi.sendSms(phone, graphCode, captchaKey, platform == LoginPlatform.APP) { json, err ->
+        IlifeApi.sendSms(phone, graphCode, captchaKey, true) { json, err ->
             runOnUiThread {
                 setLoading(false)
                 if (json == null) {
@@ -133,7 +133,7 @@ class LoginActivity : ComponentActivity() {
         setLoading(true)
         val requestPhone = phone
         val requestPlatform = platform
-        IlifeApi.login(requestPhone, smsCode, requestPlatform == LoginPlatform.APP) { json, err ->
+        IlifeApi.login(requestPhone, smsCode, true) { json, err ->
             runOnUiThread {
                 setLoading(false)
                 if (json == null) {
@@ -145,6 +145,7 @@ class LoginActivity : ComponentActivity() {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun handleLoginResult(json: JSONObject, requestPhone: String, requestPlatform: LoginPlatform) {
         val code = json.optInt("code", -999)
         if (code != 0) {
@@ -161,18 +162,16 @@ class LoginActivity : ComponentActivity() {
 
         val existing = AccountStore.get(this, requestPhone)
         val account = existing ?: Account(requestPhone)
-        if (requestPlatform == LoginPlatform.APP) account.appToken = newToken else account.token = newToken
+        account.appToken = newToken
         if (TextUtils.isEmpty(account.uid)) account.uid = loginData.optString("uid")
         if (TextUtils.isEmpty(account.eid)) account.eid = loginData.optString("eid")
         AccountStore.addOrUpdate(this, account)
         fetchUidAsync(requestPhone, newToken)
         toast(
-            if (account.hasToken() && account.hasAppToken()) {
-                "设备与积分登录均已完成"
-            } else if (requestPlatform == LoginPlatform.APP) {
-                "设备登录已完成；现在可使用设备，补充积分登录可获得更多积分"
+            if (account.hasToken()) {
+                "用水登录已完成。已保留手动导入的积分凭据；支付宝小程序授权不可用"
             } else {
-                "积分登录已完成；请先用同一手机号完成设备登录以使用设备"
+                "用水登录已完成，可接水并使用 App 积分"
             }
         )
         setResult(Activity.RESULT_OK)

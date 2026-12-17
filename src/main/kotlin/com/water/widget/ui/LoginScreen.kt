@@ -209,7 +209,7 @@ private fun LoginHero(
             Text("登录账户", modifier = Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onBackground)
         }
         Text(
-            "先完成用水登录，即可接水和使用钱包；积分登录可稍后添加。",
+            "完成用水登录即可接水、使用钱包和 App 积分。支付宝小程序授权在第三方客户端不可用。",
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(6.dp))

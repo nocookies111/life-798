@@ -72,7 +72,7 @@ class AccountsActivity : ComponentActivity() {
         when (val state = dialog) {
             DialogState.AddToken -> TextEntryDialog(
                 title = "手动添加登录信息",
-                message = "用水登录用于接水和钱包，积分登录可稍后添加。保存前会检查登录信息，请勿分享给他人。",
+                message = "用水登录用于接水、钱包和 App 积分。支付宝小程序授权不可用。保存前会检查登录信息，请勿分享给他人。",
                 fields = listOf(
                     "手机号" to "",
                     "积分登录（支付宝，可选）" to "",

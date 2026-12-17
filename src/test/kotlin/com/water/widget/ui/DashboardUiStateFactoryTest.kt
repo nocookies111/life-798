@@ -154,7 +154,7 @@ class DashboardUiStateFactoryTest {
         assertEquals(states[0].subtitle, states[0].tokenSummary)
         assertEquals("1 台设备", states[0].deviceSummary)
         assertFalse(states[1].isCurrent)
-        assertEquals("用水登录未检测 · 积分登录未完成", states[1].subtitle)
+        assertEquals("用水登录未检测 · 积分登录可选", states[1].subtitle)
     }
 
     @Test
@@ -182,8 +182,8 @@ class DashboardUiStateFactoryTest {
     fun `未检测和检测失败不能显示已完成或失效`() {
         val account = Account("unknown-account").apply { appToken = "app" }
         val unchecked = DashboardUiStateFactory.from(account, 1)
-        assertEquals("用水登录未检测 · 积分登录未完成", unchecked.accountSubtitle)
+        assertEquals("用水登录未检测 · 积分登录可选", unchecked.accountSubtitle)
         val failed = DashboardUiStateFactory.from(account, 1, appStatus = TokenValidity.FAILED)
-        assertEquals("用水登录检测失败，请重试 · 积分登录未完成", failed.accountSubtitle)
+        assertEquals("用水登录检测失败，请重试 · 积分登录可选", failed.accountSubtitle)
     }
 }

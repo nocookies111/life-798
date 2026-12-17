@@ -94,7 +94,7 @@ class HomeParallelRefreshTest {
         assertTrue(model.reloadAccounts())
         deliver(pending, 9999)
         assertEquals("--", model.uiState.value.summary.scoreTitle)
-        assertEquals("用水登录未检测 · 积分登录未完成", model.uiState.value.summary.accountSubtitle)
+        assertEquals("用水登录未检测 · 积分登录可选", model.uiState.value.summary.accountSubtitle)
     }
 
     @Test
