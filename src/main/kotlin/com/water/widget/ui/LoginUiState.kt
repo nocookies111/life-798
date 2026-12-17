@@ -1,8 +1,8 @@
 package com.water.widget.ui
 
 enum class LoginPlatform(val title: String, val description: String, val actionLabel: String) {
-    APP("用水登录", "接水、钱包和 App 积分任务需要此项登录", "完成用水登录"),
-    ALIPAY("积分登录", "可选：领取支付宝积分任务，获得更多积分", "完成积分登录")
+    APP("用水登录", "接水、钱包和 App 积分任务都使用这项登录", "完成用水登录"),
+    ALIPAY("积分登录", "支付宝小程序授权不可用。这里仍走用水登录，不需要单独授权", "完成用水登录")
 }
 
 data class LoginUiState(

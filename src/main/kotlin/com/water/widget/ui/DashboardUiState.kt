@@ -159,7 +159,7 @@ object DashboardUiStateFactory {
 
     private fun loginSummary(account: Account, appStatus: TokenValidity, alipayStatus: TokenValidity): String =
         "用水登录${if (account.hasAppToken()) appStatus.label else "未完成"} · " +
-            "积分登录${if (account.hasToken()) alipayStatus.label else "未完成"}"
+            "积分登录${if (account.hasToken()) alipayStatus.label else "可选"}"
 
     fun accountsFrom(
         accounts: List<Account>,

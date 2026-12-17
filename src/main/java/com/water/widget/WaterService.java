@@ -41,9 +41,16 @@ public class WaterService extends Service {
     private static final long FIRST_POLL_DELAY_MILLIS = 8_000L;
     private static final long POLL_INTERVAL_MILLIS = 10_000L;
     private static final long MAX_MONITOR_MILLIS = 10 * 60_000L;
+    /** 设备侧状态轮询：启动后先给设备 4s 离开 99（待机）的缓冲，再每 2s 查一次。 */
+    private static final long DEVICE_STATUS_GRACE_MILLIS = 4_000L;
+    private static final long DEVICE_STATUS_POLL_MILLIS = 2_000L;
+    /** 停止后只再查这一段时间账单；不再长时间占用"同一时刻仅一个会话"的锁。 */
+    private static final long SETTLEMENT_WINDOW_MILLIS = 60_000L;
     private static final AtomicLong NEXT_RESERVATION_ID = new AtomicLong();
     private static final AtomicLong ACTIVE_RESERVATION_ID = new AtomicLong();
     private static final AtomicLong STARTING_RESERVATION_ID = new AtomicLong();
+    /** 已停止、仅在做收尾账单查询的会话；它不占用 ACTIVE 锁，因此不会挡住再次启动。 */
+    private static final AtomicLong SETTLING_RESERVATION_ID = new AtomicLong();
 
     public static boolean isStarting() {
         return STARTING_RESERVATION_ID.get() != 0L;
@@ -103,14 +110,9 @@ public class WaterService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_QUERY_AFTER_STOP.equals(intent.getAction())) {
             Session current = session;
-            if (current != null && intent.getLongExtra(EXTRA_RESERVATION_ID, 0L) == current.reservationId) {
-                mainHandler.removeCallbacksAndMessages(null);
-                WaterControlState.clear(current.reservationId);
-                current.manualStopRequested = true;
-                current.fastPollsRemaining = 5;
-                mainHandler.postDelayed(() -> expireIfNeeded(current), Math.max(1L, current.deadlineElapsed - SystemClock.elapsedRealtime()));
-                notifyWaterProgress("正在查询本次消费…");
-                pollConsumption(current);
+            long reservationId = intent.getLongExtra(EXTRA_RESERVATION_ID, 0L);
+            if (current != null && reservationId == current.reservationId) {
+                beginSettlement(current, "正在查询本次消费…");
             } else if (current == null) {
                 stopSelf(startId);
             }
@@ -145,7 +147,15 @@ public class WaterService extends Service {
         }
         ownedReservationId = reservationId;
         if (session != null) {
-            return START_NOT_STICKY;
+            if (SETTLING_RESERVATION_ID.get() == session.reservationId) {
+                // 旧会话只是在做停止后的账单收尾，已不持有 ACTIVE 锁；
+                // 新的启动请求应当接管服务，否则用户关水后仍无法再次开水（issue #26）。
+                mainHandler.removeCallbacksAndMessages(null);
+                SETTLING_RESERVATION_ID.compareAndSet(session.reservationId, 0L);
+                session = null;
+            } else {
+                return START_NOT_STICKY;
+            }
         }
 
         final String did = intent.getStringExtra(EXTRA_DID);
@@ -233,11 +243,130 @@ public class WaterService extends Service {
         if (current.pendingBaselines == 0) beginDeviceStart(current);
     }
 
+    /**
+     * 进入"已停止、仅查账单"阶段。
+     *
+     * 关键：立刻释放 ACTIVE/STARTING/WaterControlState，让 UI 变回「启动」，并让新的
+     * 启动请求能够拿到锁（issue #26 第一症状）。收尾查询改用 SETTLING 锁维持自身回调，
+     * 不再占用"同一时刻仅一个会话"的锁。
+     */
+    private void beginSettlement(Session current, String progressText) {
+        if (!isActive(current) || current.manualStopRequested) return;
+        releaseReservation(current.reservationId);
+        SETTLING_RESERVATION_ID.set(current.reservationId);
+        mainHandler.removeCallbacksAndMessages(null);
+        current.manualStopRequested = true;
+        current.fastPollsRemaining = 5;
+        current.stopDeadlineElapsed = SystemClock.elapsedRealtime() + SETTLEMENT_WINDOW_MILLIS;
+        mainHandler.postDelayed(
+                () -> expireIfNeeded(current),
+                Math.max(1L, current.stopDeadlineElapsed - SystemClock.elapsedRealtime())
+        );
+        notifyWaterProgress(progressText);
+        pollConsumption(current);
+    }
+
+    /**
+     * 运行中轮询设备侧状态。水机在服务端接受 dev/start 后会离开 99（待机）进入
+     * 1/30/10/20；若之后重新回到 99，说明用户在设备上按了退出/结束，App 必须同步
+     * （issue #26 第二症状）。启动后留出缓冲，避免把初始 99 误判为已停止。
+     */
+    private void startDeviceStatusPolling(Session current) {
+        mainHandler.postDelayed(() -> pollDeviceStatus(current), DEVICE_STATUS_GRACE_MILLIS);
+    }
+
+    private void pollDeviceStatus(Session current) {
+        if (!isActive(current) || current.manualStopRequested || expireIfNeeded(current)) return;
+        IlifeApi.deviceStatus(current.billToken, current.did, (json, err) -> onMain(() -> {
+            if (!isActive(current) || current.manualStopRequested || expireIfNeeded(current)) return;
+            if (json != null && json.optInt("code", 0) == -99) {
+                finishWithResult(current, "登录状态已过期", "请重新完成用水登录后再试", true);
+                return;
+            }
+            DeviceStatusSnapshot snapshot = DeviceStatusParser.INSTANCE.parse(json, current.did);
+            if (snapshot == null) {
+                // 响应异常或属于上一台设备：保持当前状态，按周期重试。
+                scheduleDeviceStatusPoll(current);
+                return;
+            }
+            Integer status = snapshot.getStatus();
+            if (DeviceStatus.INSTANCE.isAbnormal(status)) {
+                finishWithResult(
+                        current,
+                        "设备状态异常",
+                        "设备当前不可用（状态 " + status + "），请检查设备后再试",
+                        true
+                );
+                return;
+            }
+            if (DeviceStatus.INSTANCE.isInUse(status)) {
+                current.sawDeviceInUse = true;
+                scheduleDeviceStatusPoll(current);
+                return;
+            }
+            if (DeviceStatus.INSTANCE.isStandby(status) && current.sawDeviceInUse) {
+                // 设备侧已退出，App 同步进入收尾：解锁 + 更新 UI + 查询本次账单。
+                showResult("设备已结束使用", "设备侧已退出，正在查询本次消费…", false);
+                beginSettlement(current, "设备已结束使用，正在查询本次消费…");
+                return;
+            }
+            // 首次读到 99 尚不能判定（设备可能刚接受启动还没切换状态）。
+            scheduleDeviceStatusPoll(current);
+        }));
+    }
+
+    private void scheduleDeviceStatusPoll(Session current) {
+        if (!isActive(current) || current.manualStopRequested || expireIfNeeded(current)) return;
+        mainHandler.postDelayed(() -> pollDeviceStatus(current), DEVICE_STATUS_POLL_MILLIS);
+    }
+
+    /**
+     * 启动前确保服务端账号偏好 useScore=1（默认使用积分）。
+     *
+     * 这是服务端账号偏好，决定结算时是否优先抵扣积分，与 dev/start 的 ptype 无关。
+     * 读写失败不阻断出水：用户仍可开水，只是本次可能不走积分抵扣；
+     * 结果写进通知/日志，不谎报"已开启积分"。
+     */
+    private void ensureUseScore(Session current, Runnable proceed) {
+        if (!UseScorePreference.DEFAULT_ENABLED) {
+            proceed.run();
+            return;
+        }
+        final String token = current.billToken;
+        final String accountKey = current.accountKey == null ? "" : current.accountKey;
+        IlifeApi.readUseScore(token, (beforeJson, beforeErr) -> onMain(() -> {
+            if (!isActive(current)) return;
+            int before = UseScoreSync.INSTANCE.evaluateRead(beforeJson);
+            if (UseScoreSync.INSTANCE.decide(before, true)) {
+                // 服务端已是开启状态，无需写请求，直接出水。
+                UseScorePreference.INSTANCE.markEnabled(this, accountKey, true, true);
+                proceed.run();
+                return;
+            }
+            IlifeApi.setUseScore(token, true, (writeJson, writeErr) -> onMain(() -> {
+                if (!isActive(current)) return;
+                if (!UseScoreSync.INSTANCE.evaluateWrite(writeJson)) {
+                    notifyWaterProgress("积分偏好写入失败，本次可能不使用积分");
+                    proceed.run();
+                    return;
+                }
+                IlifeApi.readUseScore(token, (afterJson, afterErr) -> onMain(() -> {
+                    if (!isActive(current)) return;
+                    int after = UseScoreSync.INSTANCE.evaluateRead(afterJson);
+                    boolean ok = after == 1;
+                    UseScorePreference.INSTANCE.markEnabled(this, accountKey, ok, ok);
+                    if (!ok) notifyWaterProgress("积分偏好未生效，本次可能不使用积分");
+                    proceed.run();
+                }));
+            }));
+        }));
+    }
+
     private void beginDeviceStart(Session current) {
         if (!isActive(current) || current.baselineFrozen || expireIfNeeded(current)) return;
         current.baselineFrozen = true;
         current.monitoringStartedAt = System.currentTimeMillis() / 1_000L * 1_000L;
-        WaterApi.startWithToken(current.billToken, current.did, status ->
+        ensureUseScore(current, () -> WaterApi.startWithToken(current.billToken, current.did, status ->
                 onMain(() -> {
                     if (!isActive(current)) return;
                     STARTING_RESERVATION_ID.compareAndSet(current.reservationId, 0L);
@@ -255,12 +384,13 @@ public class WaterService extends Service {
                     if (expireIfNeeded(current)) return;
                     WaterControlState.started(current.reservationId);
                     notifyWaterProgress("设备已启动，接水结束后将显示本次花费");
+                    startDeviceStatusPolling(current);
                     mainHandler.postDelayed(
                             () -> pollConsumption(current),
                             FIRST_POLL_DELAY_MILLIS
                     );
                 })
-        );
+        ));
     }
 
     private void pollConsumption(Session current) {
@@ -302,9 +432,10 @@ public class WaterService extends Service {
     }
 
     private void readScores(Session current, IlifeApi.JsonCallback callback) {
-        IlifeApi.scoreLstWithToken(current.scoreToken, (json, err) -> {
-            if (json != null && json.optInt("code", 0) == -99 && !current.scoreToken.equals(current.billToken)) {
-                IlifeApi.scoreLstWithToken(current.billToken, callback);
+        boolean scoreIsApp = current.scoreToken.equals(current.billToken);
+        IlifeApi.scoreLstWithToken(current.scoreToken, scoreIsApp, (json, err) -> {
+            if (json != null && json.optInt("code", 0) == -99 && !scoreIsApp) {
+                IlifeApi.scoreLstWithToken(current.billToken, true, callback);
             } else {
                 callback.onResult(json, err);
             }
@@ -334,7 +465,8 @@ public class WaterService extends Service {
     }
 
     private boolean expireIfNeeded(Session current) {
-        if (SystemClock.elapsedRealtime() < current.deadlineElapsed) return false;
+        long deadline = current.manualStopRequested ? current.stopDeadlineElapsed : current.deadlineElapsed;
+        if (SystemClock.elapsedRealtime() < deadline) return false;
         if (isActive(current)) {
             finishWithResult(current, "本次接水提醒已结束", "暂未获取到本次花费，请稍后查看消费记录", false);
         }
@@ -445,14 +577,18 @@ public class WaterService extends Service {
     }
 
     private boolean isActive(Session expected) {
-        return session == expected &&
-                ACTIVE_RESERVATION_ID.get() == expected.reservationId;
+        if (session != expected) return false;
+        // 活动会话持有 ACTIVE 锁；停止后的收尾会话持有 SETTLING 锁。
+        // 两者都允许其异步回调继续跑，但只有 ACTIVE 会挡住新的启动。
+        return ACTIVE_RESERVATION_ID.get() == expected.reservationId
+                || SETTLING_RESERVATION_ID.get() == expected.reservationId;
     }
 
     private static void releaseReservation(long reservationId) {
         if (reservationId > 0L) {
             ACTIVE_RESERVATION_ID.compareAndSet(reservationId, 0L);
             STARTING_RESERVATION_ID.compareAndSet(reservationId, 0L);
+            SETTLING_RESERVATION_ID.compareAndSet(reservationId, 0L);
             WaterControlState.clear(reservationId);
         }
     }
@@ -514,6 +650,8 @@ public class WaterService extends Service {
         int pollGeneration;
         int fastPollsRemaining;
         boolean manualStopRequested;
+        long stopDeadlineElapsed;
+        boolean sawDeviceInUse;
         int pendingBaselines;
         boolean baselineFrozen;
         long monitoringStartedAt;

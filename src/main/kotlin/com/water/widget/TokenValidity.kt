@@ -7,12 +7,14 @@ enum class TokenValidity(val label: String) {
     CHECKING("检测中…"),
     VALID("有效"),
     EXPIRED("需重新验证"),
+    LIMITED("请求过于频繁，请稍后再试"),
     FAILED("检测失败，请重试");
 
     companion object {
         fun from(json: JSONObject?): TokenValidity = when (json?.optInt("code", -999)) {
             0 -> VALID
             -99 -> EXPIRED
+            -98 -> LIMITED
             else -> FAILED
         }
 

@@ -250,8 +250,9 @@ class ConfigActivity : ComponentActivity() {
         }
         val (onMission, onLogs, onWallet) = scoreRefreshCallbacks(generation, account, onComplete)
         val walletToken = account.appToken?.takeIf { it.isNotBlank() } ?: token
-        IlifeApi.missionLstWithToken(token, !account.hasToken(), onMission)
-        IlifeApi.scoreLstWithToken(token, onLogs)
+        val useAppScore = !account.hasToken()
+        IlifeApi.missionLstWithToken(token, useAppScore, onMission)
+        IlifeApi.scoreLstWithToken(token, useAppScore, onLogs)
         IlifeApi.walletOwnerWithToken(walletToken, onWallet)
     }
 

@@ -45,8 +45,9 @@ class ScoreActivity : ComponentActivity() {
         ) }
         accounts.forEachIndexed { index, account ->
             val token = account.token?.takeIf { it.isNotBlank() } ?: account.appToken
-            IlifeApi.missionLstWithToken(token, !account.hasToken()) { missionJson, missionErr ->
-                IlifeApi.scoreLstWithToken(token) { scoreJson, scoreErr ->
+            val useApp = !account.hasToken()
+            IlifeApi.missionLstWithToken(token, useApp) { missionJson, missionErr ->
+                IlifeApi.scoreLstWithToken(token, useApp) { scoreJson, scoreErr ->
                     runOnUiThread {
                         updateState(generation, index) { current ->
                             val loginError = TokenValidity.expiredMessage(missionJson, !account.hasToken())

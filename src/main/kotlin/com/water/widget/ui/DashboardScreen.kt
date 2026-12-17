@@ -748,6 +748,8 @@ private fun MineTab(
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
         SettingsRow(Icons.Default.AccountBalanceWallet, "钱包与充值",
             if (state.hasAppToken) "查看余额、充值与积分兑换" else "需要用水登录", onWallet)
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        UseScoreSettingsRow()
     }
     SettingsGroup("自动任务") {
         AutoTaskSettings()

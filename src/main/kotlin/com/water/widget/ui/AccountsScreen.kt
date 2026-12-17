@@ -94,7 +94,7 @@ fun AccountsScreen(
                     if (accounts.isEmpty()) {
                         Text("添加账户", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                         Text(
-                            "设备登录用于使用设备，积分登录可按需补充。",
+                            "用水登录用于接水、钱包和 App 积分。支付宝小程序授权不可用。",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 13.sp
                         )
@@ -210,7 +210,7 @@ private fun AccountCard(
                 }
             }
             AccountInfoRow("用水登录", if (account.appToken.isNotBlank()) account.appStatus.label else "未登录")
-            AccountInfoRow("积分登录", if (account.alipayToken.isNotBlank()) account.alipayStatus.label else "未登录")
+            AccountInfoRow("积分登录", if (account.alipayToken.isNotBlank()) account.alipayStatus.label else "可选，未使用")
             AccountInfoRow("设备", account.deviceSummary)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = { onSetCurrent(account.phone) }, enabled = !account.current, modifier = Modifier.weight(1f)) {
@@ -242,8 +242,8 @@ private fun AccountCard(
                     }
                     Surface(shape = WaterShapeTokens.compact, color = MaterialTheme.colorScheme.surfaceVariant) {
                         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            AccountInfoRow("积分登录", if (account.alipayToken.isNotBlank()) account.alipayStatus.label else "未登录")
-                            Text("可选，用于领取支付宝积分任务", style = MaterialTheme.typography.bodySmall)
+                            AccountInfoRow("积分登录", if (account.alipayToken.isNotBlank()) account.alipayStatus.label else "可选，未使用")
+                            Text("可选。支付宝小程序授权不可用，用水登录即可使用 App 积分", style = MaterialTheme.typography.bodySmall)
                             OutlinedButton(onClick = { showDetails = false; onRelogin(account.phone, false) }, modifier = Modifier.fillMaxWidth()) {
                                 Text(if (account.alipayToken.isBlank()) "登录积分账号" else "重新登录积分账号")
                             }
